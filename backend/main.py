@@ -30,6 +30,9 @@ logger = logging.getLogger(__name__)
 async def lifespan(app: FastAPI):
     logger.info("Starting application...")
     await init_db()
+    # 初始化 agent transport（MQTT 模式下建立 broker 连接）
+    from agents import init_transport, shutdown_transport
+    await init_transport()
     # Resolve MANAGER_PUBLIC_URL from the nodes table unless explicitly overridden.
     # Fails fast if the backend hostname is not registered (the operator must
     # either insert it or set BACKEND_HOSTNAME / MANAGER_PUBLIC_URL).
@@ -42,6 +45,7 @@ async def lifespan(app: FastAPI):
     yield
     logger.info("Shutting down application...")
     TaskScheduler.shutdown()
+    await shutdown_transport()
 
 
 app = FastAPI(

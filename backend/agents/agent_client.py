@@ -1,23 +1,34 @@
 import logging
 from typing import Optional
 
-import httpx
-
 from config import settings
-from schemas import ContainerStartRequest, ContainerStatus, ContainerLogsResponse
+from schemas import ContainerStartRequest
+
+from .transport import AgentTransport, HttpTransport
 
 logger = logging.getLogger(__name__)
 
 
 class AgentClient:
-    def __init__(self, timeout: int | None = None, agent_port: int = 8001):
+    """
+    与 node_agent 通信的客户端。所有方法对外签名保持向后兼容。
+    内部通过 transport 层完成实际通信，transport 由 backend/agents/__init__.py 的
+    create_agent_client() 工厂注入；显式 AgentClient() 构造时默认使用 HttpTransport。
+    """
+
+    def __init__(
+        self,
+        timeout: Optional[int] = None,
+        agent_port: int = 8001,
+        transport: Optional[AgentTransport] = None,
+    ):
         self.timeout = timeout if timeout is not None else settings.agent_request_timeout
         self.agent_port = agent_port
+        self.transport: AgentTransport = transport or HttpTransport(
+            agent_port=agent_port, default_timeout=self.timeout
+        )
 
-    def _build_url(self, endpoint: str, path: str) -> str:
-        if endpoint.startswith("http://") or endpoint.startswith("https://"):
-            return f"{endpoint.rstrip('/')}{path}"
-        return f"http://{endpoint}:{self.agent_port}{path}"
+    # ──────────────────────── 容器生命周期 ────────────────────────
 
     async def start_container(
         self,
@@ -27,19 +38,16 @@ class AgentClient:
         container_name: str,
         request: ContainerStartRequest,
     ) -> tuple[bool, dict]:
-        url = self._build_url(management_ip, f"/containers/{task_id}/{node_id}/start")
-        try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
-                response = await client.post(url, json=request.model_dump())
-                if response.status_code == 200:
-                    return True, response.json()
-                else:
-                    return False, {
-                        "error": response.text,
-                        "status_code": response.status_code,
-                    }
-        except httpx.RequestError as e:
-            return False, {"error": str(e), "status_code": None}
+        status, body = await self.transport.request(
+            management_ip,
+            "POST",
+            f"/containers/{task_id}/{node_id}/start",
+            body=request.model_dump(),
+            timeout=self.timeout,
+        )
+        if status == 200:
+            return True, body
+        return False, {"error": _err(body), "status_code": status or None}
 
     async def stop_container(
         self,
@@ -47,19 +55,15 @@ class AgentClient:
         task_id: str,
         node_id: str,
     ) -> tuple[bool, dict]:
-        url = self._build_url(management_ip, f"/containers/{task_id}/{node_id}/stop")
-        try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
-                response = await client.post(url)
-                if response.status_code == 200:
-                    return True, response.json()
-                else:
-                    return False, {
-                        "error": response.text,
-                        "status_code": response.status_code,
-                    }
-        except httpx.RequestError as e:
-            return False, {"error": str(e), "status_code": None}
+        status, body = await self.transport.request(
+            management_ip,
+            "POST",
+            f"/containers/{task_id}/{node_id}/stop",
+            timeout=self.timeout,
+        )
+        if status == 200:
+            return True, body
+        return False, {"error": _err(body), "status_code": status or None}
 
     async def delete_container(
         self,
@@ -67,19 +71,15 @@ class AgentClient:
         task_id: str,
         node_id: str,
     ) -> tuple[bool, dict]:
-        url = self._build_url(management_ip, f"/containers/{task_id}/{node_id}")
-        try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
-                response = await client.delete(url)
-                if response.status_code == 200:
-                    return True, response.json()
-                else:
-                    return False, {
-                        "error": response.text,
-                        "status_code": response.status_code,
-                    }
-        except httpx.RequestError as e:
-            return False, {"error": str(e), "status_code": None}
+        status, body = await self.transport.request(
+            management_ip,
+            "DELETE",
+            f"/containers/{task_id}/{node_id}",
+            timeout=self.timeout,
+        )
+        if status == 200:
+            return True, body
+        return False, {"error": _err(body), "status_code": status or None}
 
     async def get_container_status(
         self,
@@ -87,21 +87,19 @@ class AgentClient:
         task_id: str,
         node_id: str,
     ) -> tuple[str, bool, Optional[str]]:
-        url = self._build_url(management_ip, f"/containers/{task_id}/{node_id}/status")
-        try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
-                response = await client.get(url)
-                if response.status_code == 200:
-                    data = response.json()
-                    return (
-                        data.get("status", "unknown"),
-                        data.get("healthy", False),
-                        data.get("message"),
-                    )
-                else:
-                    return "unknown", False, response.text
-        except httpx.RequestError as e:
-            return "unknown", False, str(e)
+        status, body = await self.transport.request(
+            management_ip,
+            "GET",
+            f"/containers/{task_id}/{node_id}/status",
+            timeout=self.timeout,
+        )
+        if status == 200 and isinstance(body, dict):
+            return (
+                body.get("status", "unknown"),
+                body.get("healthy", False),
+                body.get("message"),
+            )
+        return "unknown", False, _err(body)
 
     async def get_container_logs(
         self,
@@ -109,17 +107,17 @@ class AgentClient:
         task_id: str,
         node_id: str,
     ) -> tuple[Optional[str], Optional[str]]:
-        url = self._build_url(management_ip, f"/containers/{task_id}/{node_id}/logs")
-        try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
-                response = await client.get(url)
-                if response.status_code == 200:
-                    data = response.json()
-                    return data.get("logs", ""), None
-                else:
-                    return None, response.text
-        except httpx.RequestError as e:
-            return None, str(e)
+        status, body = await self.transport.request(
+            management_ip,
+            "GET",
+            f"/containers/{task_id}/{node_id}/logs",
+            timeout=self.timeout,
+        )
+        if status == 200 and isinstance(body, dict):
+            return body.get("logs", ""), None
+        return None, _err(body)
+
+    # ──────────────────────── 健康检查 ────────────────────────
 
     async def check_port(
         self,
@@ -128,17 +126,16 @@ class AgentClient:
         node_id: str,
         port: int,
     ) -> tuple[bool, Optional[str]]:
-        url = self._build_url(management_ip, f"/health-check/port/{task_id}/{node_id}")
-        try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
-                response = await client.get(url, params={"port": port})
-                if response.status_code == 200:
-                    data = response.json()
-                    return data.get("healthy", False), data.get("message")
-                else:
-                    return False, response.text
-        except httpx.RequestError as e:
-            return False, str(e)
+        status, body = await self.transport.request(
+            management_ip,
+            "GET",
+            f"/health-check/port/{task_id}/{node_id}",
+            params={"port": port},
+            timeout=self.timeout,
+        )
+        if status == 200 and isinstance(body, dict):
+            return body.get("healthy", False), body.get("message")
+        return False, _err(body)
 
     async def check_http(
         self,
@@ -147,17 +144,16 @@ class AgentClient:
         node_id: str,
         url: str,
     ) -> tuple[bool, Optional[str]]:
-        check_url = self._build_url(management_ip, f"/health-check/http/{task_id}/{node_id}")
-        try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
-                response = await client.get(check_url, params={"url": url})
-                if response.status_code == 200:
-                    data = response.json()
-                    return data.get("healthy", False), data.get("message")
-                else:
-                    return False, response.text
-        except httpx.RequestError as e:
-            return False, str(e)
+        status, body = await self.transport.request(
+            management_ip,
+            "GET",
+            f"/health-check/http/{task_id}/{node_id}",
+            params={"url": url},
+            timeout=self.timeout,
+        )
+        if status == 200 and isinstance(body, dict):
+            return body.get("healthy", False), body.get("message")
+        return False, _err(body)
 
     async def check_log(
         self,
@@ -166,17 +162,16 @@ class AgentClient:
         node_id: str,
         keyword: str,
     ) -> tuple[bool, Optional[str]]:
-        url = self._build_url(management_ip, f"/health-check/log/{task_id}/{node_id}")
-        try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
-                response = await client.get(url, params={"keyword": keyword})
-                if response.status_code == 200:
-                    data = response.json()
-                    return data.get("healthy", False), data.get("message")
-                else:
-                    return False, response.text
-        except httpx.RequestError as e:
-            return False, str(e)
+        status, body = await self.transport.request(
+            management_ip,
+            "GET",
+            f"/health-check/log/{task_id}/{node_id}",
+            params={"keyword": keyword},
+            timeout=self.timeout,
+        )
+        if status == 200 and isinstance(body, dict):
+            return body.get("healthy", False), body.get("message")
+        return False, _err(body)
 
     async def check_container_running(
         self,
@@ -184,17 +179,18 @@ class AgentClient:
         task_id: str,
         container_name: str,
     ) -> tuple[bool, Optional[str]]:
-        url = self._build_url(management_ip, f"/health-check/container/{task_id}")
-        try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
-                response = await client.get(url, params={"container": container_name})
-                if response.status_code == 200:
-                    data = response.json()
-                    return data.get("healthy", False), data.get("message")
-                else:
-                    return False, response.text
-        except httpx.RequestError as e:
-            return False, str(e)
+        status, body = await self.transport.request(
+            management_ip,
+            "GET",
+            f"/health-check/container/{task_id}",
+            params={"container": container_name},
+            timeout=self.timeout,
+        )
+        if status == 200 and isinstance(body, dict):
+            return body.get("healthy", False), body.get("message")
+        return False, _err(body)
+
+    # ──────────────────────── 节点管理 / 端口预检 ────────────────────────
 
     async def preflight_ports(
         self,
@@ -203,63 +199,68 @@ class AgentClient:
         network_mode: str,
         exclude_container_name: Optional[str] = None,
     ) -> tuple[bool, dict]:
-        url = self._build_url(management_ip, "/preflight/ports")
         payload = {
             "ports": ports or {},
             "network_mode": network_mode,
             "exclude_container_name": exclude_container_name,
         }
-        try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
-                response = await client.post(url, json=payload)
-                if response.status_code == 200:
-                    return True, response.json()
-                return False, {
-                    "error": response.text,
-                    "status_code": response.status_code,
-                }
-        except httpx.RequestError as e:
-            return False, {"error": str(e), "status_code": None}
+        status, body = await self.transport.request(
+            management_ip,
+            "POST",
+            "/preflight/ports",
+            body=payload,
+            timeout=self.timeout,
+        )
+        if status == 200:
+            return True, body
+        return False, {"error": _err(body), "status_code": status or None}
 
     async def list_managed_containers(
         self,
         management_ip: str,
     ) -> tuple[bool, dict]:
-        url = self._build_url(management_ip, "/containers/managed")
-        try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
-                response = await client.get(url)
-                if response.status_code == 200:
-                    return True, {"containers": response.json()}
-                return False, {"error": response.text}
-        except httpx.RequestError as e:
-            return False, {"error": str(e)}
+        status, body = await self.transport.request(
+            management_ip,
+            "GET",
+            "/containers/managed",
+            timeout=self.timeout,
+        )
+        if status == 200:
+            return True, {"containers": body}
+        return False, {"error": _err(body)}
 
     async def get_resources(
         self,
         management_ip: str,
     ) -> tuple[bool, dict]:
-        url = self._build_url(management_ip, "/resources")
-        try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
-                response = await client.get(url)
-                if response.status_code == 200:
-                    return True, response.json()
-                return False, {"error": response.text, "status_code": response.status_code}
-        except httpx.RequestError as e:
-            return False, {"error": str(e), "status_code": None}
+        status, body = await self.transport.request(
+            management_ip,
+            "GET",
+            "/resources",
+            timeout=self.timeout,
+        )
+        if status == 200:
+            return True, body
+        return False, {"error": _err(body), "status_code": status or None}
 
     async def delete_container_by_name(
         self,
         management_ip: str,
         container_name: str,
     ) -> tuple[bool, dict]:
-        url = self._build_url(management_ip, f"/managed-containers/{container_name}")
-        try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
-                response = await client.delete(url)
-                if response.status_code == 200:
-                    return True, response.json()
-                return False, {"error": response.text}
-        except httpx.RequestError as e:
-            return False, {"error": str(e)}
+        status, body = await self.transport.request(
+            management_ip,
+            "DELETE",
+            f"/managed-containers/{container_name}",
+            timeout=self.timeout,
+        )
+        if status == 200:
+            return True, body
+        return False, {"error": _err(body)}
+
+
+def _err(body) -> str:
+    """从响应 body 中提取错误信息。"""
+    if isinstance(body, dict):
+        return body.get("error") or body.get("raw") or str(body)
+    return str(body) if body else "unknown error"

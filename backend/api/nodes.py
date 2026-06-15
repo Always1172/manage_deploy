@@ -6,7 +6,8 @@ import ipaddress
 import re
 
 from database import get_db
-from agents.agent_client import AgentClient
+from agents import create_agent_client
+from config import settings
 from models import Node as NodeModel, TaskInstanceNode
 from schemas import (
     NodeCreate,
@@ -23,6 +24,9 @@ MANAGED_CONTAINER_PATTERN = re.compile(r"^[0-9a-f-]{36}_[0-9a-f-]{36}$")
 
 
 def _get_node_endpoint(node: NodeModel) -> str:
+    # MQTT 模式下用 node.id 作为路由标识；HTTP 模式下用 agent_address 或 management_ip
+    if settings.agent_transport == "mqtt":
+        return node.id
     return node.agent_address or node.management_ip
 
 
@@ -35,7 +39,7 @@ async def _load_node_or_404(db: AsyncSession, node_id: str) -> NodeModel:
 
 
 async def _list_orphan_containers(db: AsyncSession, node: NodeModel) -> list[OrphanContainerResponse]:
-    success, result = await AgentClient().list_managed_containers(_get_node_endpoint(node))
+    success, result = await create_agent_client().list_managed_containers(_get_node_endpoint(node))
     if not success:
         raise HTTPException(status_code=500, detail=result.get("error") or "Failed to list managed containers")
 
@@ -134,7 +138,7 @@ async def sync_node_resources(
     db: AsyncSession = Depends(get_db),
 ):
     node = await _load_node_or_404(db, node_id)
-    success, result = await AgentClient().get_resources(_get_node_endpoint(node))
+    success, result = await create_agent_client().get_resources(_get_node_endpoint(node))
     if not success:
         raise HTTPException(
             status_code=502,
@@ -206,7 +210,7 @@ async def cleanup_node_orphans(
 
     succeeded: list[str] = []
     failed: dict[str, str] = {}
-    client = AgentClient()
+    client = create_agent_client()
 
     for container_name in target_names:
         if container_name not in allowed_names:

@@ -10,6 +10,7 @@ dependencies = [
     "httpx>=0.27.0",
     "pydantic>=2.9.0",
     "pydantic-settings>=2.6.0",
+    "aiomqtt>=2.3.0",
 ]
 
 [project.scripts]

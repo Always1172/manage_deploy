@@ -18,6 +18,14 @@ class Settings(BaseSettings):
     health_check_timeout: int = 30
     health_check_max_retries: int = 3
 
+    # Agent transport: "http" (默认, 直连模式) | "mqtt" (跨 NAT 模式)
+    agent_transport: str = "http"
+    mqtt_broker_host: str = "localhost"
+    mqtt_broker_port: int = 1883
+    mqtt_topic_prefix: str = "md"
+    mqtt_client_id: str = "backend"
+    mqtt_request_timeout: int = 60
+
     # Business network (container-to-container communication) - dual-stack IPv6 + IPv4
     ipv6_network: str = "2001:db8:1::/64"
     ipv4_network: str = "10.0.1.0/24"
@@ -66,3 +74,5 @@ class Settings(BaseSettings):
 
 
 settings = Settings()
+
+

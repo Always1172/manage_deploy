@@ -18,7 +18,9 @@ from enums import TaskStatus, NodeStatus
 from schemas import ContainerStartRequest
 from services.runtime_fields import build_container_start_request
 from services.runtime_composer import compose_container_runtime
-from agents.agent_client import AgentClient
+from agents import AgentClient, create_agent_client
+from config import settings as _settings
+
 
 logger = logging.getLogger(__name__)
 
@@ -156,7 +158,7 @@ async def reconcile_stale_running_node_independent(
 class DAGExecutor:
     def __init__(self, db: AsyncSession):
         self.db = db
-        self.agent_client = AgentClient()
+        self.agent_client = create_agent_client()
 
     async def get_instance_with_graph(self, instance_id: str) -> Optional[TaskInstance]:
         result = await self.db.execute(
@@ -225,6 +227,9 @@ class DAGExecutor:
         return result.scalar_one_or_none()
 
     def _get_agent_endpoint(self, machine: NodeModel) -> str:
+        # MQTT模式下用node.id作为路由标识；HTTP模式下用agent_address或management_ip
+        if _settings.agent_transport == "mqtt":
+            return machine.id
         return machine.agent_address or machine.management_ip
 
     async def _record_agent_failure_event(

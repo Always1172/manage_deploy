@@ -1,0 +1,97 @@
+# 跨 NAT 容器分发演示 -- MQTT 模式
+#
+# 网络拓扑（双网络隔离，证明 NAT 穿透有效）：
+#
+#   intranet (172.30.0.0/24)         extranet (172.31.0.0/24)
+#
+#   ┌────────────────┐                ┌────────────────┐
+#   │  task-manager  │                │   node-agent    │
+#   │  (intranet)    │                │   (extranet)    │
+#   └────────┬───────┘                └────────┬────────┘
+#            │                                  │ (主动外连，穿透 NAT)
+#            └──────────┬──────────────────────┘
+#                       ▼
+#                ┌────────────┐
+#                │    emqx     │   (双网络都加入)
+#                └────────────┘
+#
+#   task-manager <--X--> node-agent  (两端互相不可达)
+#
+# 启动：docker compose -f docker-compose.mqtt.yml up --build -d
+# 验证：bash verify_mqtt.sh
+# 清理：docker compose -f docker-compose.mqtt.yml down -v
+
+services:
+  emqx:
+    image: emqx/emqx:5.8
+    container_name: md-emqx
+    networks:
+      - intranet
+      - extranet
+    ports:
+      - "1883:1883"
+      - "18083:18083"
+    environment:
+      - EMQX_NAME=manage_deploy
+    healthcheck:
+      test: ["CMD", "emqx", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  task-manager:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: md-task-manager
+    ports:
+      - "8000:8000"
+    environment:
+      - DATABASE_URL=sqlite+aiosqlite:///./task_manager.db
+      - AGENT_TRANSPORT=mqtt
+      - MQTT_BROKER_HOST=emqx
+      - MQTT_BROKER_PORT=1883
+      - MQTT_TOPIC_PREFIX=md
+      - MQTT_CLIENT_ID=backend
+      - BACKEND_HOSTNAME=admin
+      - MANAGER_PUBLIC_URL=http://task-manager:8000
+      - AUTH_BYPASS=true
+    volumes:
+      - ./backend:/app
+    networks:
+      - intranet                          # 只在 intranet（无法直连 node-agent）
+    depends_on:
+      emqx:
+        condition: service_healthy
+
+  node-agent:
+    build:
+      context: ./node_agent
+      dockerfile: Dockerfile
+    container_name: md-node-agent
+    environment:
+      - AGENT_TRANSPORT=mqtt
+      - MQTT_BROKER_HOST=emqx
+      - MQTT_BROKER_PORT=1883
+      - MQTT_TOPIC_PREFIX=md
+      - MQTT_NODE_ID=node-demo-1
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks:
+      - extranet                          # 只在 extranet（模拟 NAT 后，无法被直连）
+    privileged: true
+    depends_on:
+      emqx:
+        condition: service_healthy
+
+networks:
+  intranet:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
+  extranet:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.31.0.0/24

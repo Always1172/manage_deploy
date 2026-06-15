@@ -279,6 +279,29 @@ async def get_host_resources():
 
 
 if __name__ == "__main__":
-    import uvicorn
+    if settings.agent_transport == "mqtt":
+        # MQTT 模式：不监听 HTTP，主动连 Broker，处理跨 NAT 请求
+        import asyncio
 
-    uvicorn.run(app, host="0.0.0.0", port=settings.agent_port)
+        from mqtt_handler import run as run_mqtt
+
+        if not settings.mqtt_node_id:
+            raise RuntimeError("MQTT 模式下必须设置 MQTT_NODE_ID 环境变量")
+
+        logger.info(
+            f"Node Agent (MQTT mode) starting, node_id={settings.mqtt_node_id}, "
+            f"broker={settings.mqtt_broker_host}:{settings.mqtt_broker_port}"
+        )
+        asyncio.run(
+            run_mqtt(
+                broker_host=settings.mqtt_broker_host,
+                broker_port=settings.mqtt_broker_port,
+                node_id=settings.mqtt_node_id,
+                topic_prefix=settings.mqtt_topic_prefix,
+                docker=docker_handler,
+            )
+        )
+    else:
+        import uvicorn
+
+        uvicorn.run(app, host="0.0.0.0", port=settings.agent_port)

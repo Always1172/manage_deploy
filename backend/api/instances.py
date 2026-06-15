@@ -983,13 +983,13 @@ async def get_node_logs(instance_id: str, node_id: str, db: AsyncSession = Depen
     node = result.scalar_one_or_none()
     if not node:
         raise HTTPException(status_code=404, detail="Node not found")
-    from agents.agent_client import AgentClient
+    from agents import create_agent_client, node_endpoint
     node_result = await db.execute(select(NodeModel).where(NodeModel.id == node.node_id))
     machine = node_result.scalar_one_or_none()
     if not machine:
         raise HTTPException(status_code=404, detail="Node machine not found")
-    logs, error = await AgentClient().get_container_logs(
-        management_ip=machine.agent_address or machine.management_ip,
+    logs, error = await create_agent_client().get_container_logs(
+        management_ip=node_endpoint(machine),
         task_id=instance_id,
         node_id=node_id,
     )
